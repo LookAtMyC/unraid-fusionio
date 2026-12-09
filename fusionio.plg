@@ -508,7 +508,6 @@ function fio_mount(string $id): string {
     }
     $out = fio_run("mount -t " . escapeshellarg($fsType) . " $opts " . escapeshellarg($c['part']) . ' ' . escapeshellarg($mp), $rc);
     if ($rc !== 0) { @rmdir($mp); throw new FioError("mount failed: $out"); }
-    @chmod($mp, 0777);
     fio_log("mounted {$c['part']} ({$c['product']}, SN {$c['serial']}) at $mp");
     return $mp;
 }
