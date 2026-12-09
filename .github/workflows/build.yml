@@ -1,17 +1,30 @@
 name: Build drivers
 
+# Builds the driver for new Unraid kernels, publishes each one as a release,
+# and pins its SHA-256 in the plugin (drivers.sha256 -> fusionio.plg) with a
+# new plugin version. The plugin loads only drivers pinned this way.
+#
+# Published drivers are never replaced: their bytes must always match the
+# checksum that plugin versions already carry. To rebuild one on purpose,
+# delete its release and tag first.
+
 on:
   schedule:
     - cron: "17 4 * * *"   # daily: pick up new Unraid releases
   workflow_dispatch:
     inputs:
       versions:
-        description: "Unraid versions to (re)build, space separated (empty = all missing)"
+        description: "Unraid versions to build, space separated (empty = all missing). Already published kernels are never rebuilt."
         required: false
         default: ""
 
 permissions:
-  contents: write
+  contents: read
+
+# One run at a time: the publish job commits to main.
+concurrency:
+  group: build-drivers
+  cancel-in-progress: false
 
 jobs:
   plan:
@@ -53,19 +66,78 @@ jobs:
           [[ "$UNRAID" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-.][A-Za-z0-9.]+)?$ ]] || { echo "bad version: $UNRAID"; exit 1; }
           [[ "$KERNEL" =~ ^[0-9]+\.[0-9]+\.[0-9]+-Unraid$ ]] || { echo "bad kernel: $KERNEL"; exit 1; }
           bash build/build.sh "$UNRAID" out
-      - name: Publish release
+          [ -f "out/iomemory-vsl-$KERNEL.ko" ] || { echo "build did not produce iomemory-vsl-$KERNEL.ko"; exit 1; }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: driver-${{ matrix.kernel }}
+          path: out/
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: [plan, build]
+    # also when some builds failed: publish and pin the ones that worked
+    if: ${{ !cancelled() && needs.plan.outputs.any == 'true' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: driver-*
+          path: out
+          merge-multiple: true
+      - name: Publish releases and pin their checksums
         env:
           GH_TOKEN: ${{ github.token }}
-          UNRAID: ${{ matrix.unraid }}
-          KERNEL: ${{ matrix.kernel }}
+          MATRIX: ${{ needs.plan.outputs.matrix }}
         run: |
-          tag="$KERNEL"
-          notes="Fusion-io iomemory-vsl driver for kernel ${tag} (Unraid ${UNRAID}).
+          shopt -s nullglob
+          published=()
+          failed=0
+          for ko in out/iomemory-vsl-*.ko; do
+            kernel="$(basename "$ko" .ko)"; kernel="${kernel#iomemory-vsl-}"
+            [[ "$kernel" =~ ^[0-9]+\.[0-9]+\.[0-9]+-Unraid$ ]] || { echo "::error::bad kernel: $kernel"; failed=1; continue; }
+            # only kernels this run planned to build
+            echo "$MATRIX" | jq -e --arg k "$kernel" 'any(.include[]; .kernel == $k)' >/dev/null \
+              || { echo "::error::$kernel was not planned in this run"; failed=1; continue; }
+            info="out/iomemory-vsl-$kernel.txt"
+            unraid="$(sed -n 's/^unraid_version=//p' "$info")"
+            # Never touch a published release: its bytes are pinned in plugin versions.
+            if gh release view "$kernel" >/dev/null 2>&1; then
+              echo "::error::release $kernel already exists; published drivers are never replaced"
+              failed=1; continue
+            fi
+            notes="Fusion-io iomemory-vsl driver for kernel ${kernel} (Unraid ${unraid}).
 
-          $(cat out/*.txt)"
-          if gh release view "$tag" >/dev/null 2>&1; then
-            gh release upload "$tag" out/* --clobber
-            gh release edit "$tag" --notes "$notes"
-          else
-            gh release create "$tag" out/* --title "Driver for $tag (Unraid ${UNRAID})" --notes "$notes"
+          $(cat "$info")"
+            if gh release create "$kernel" "$ko" "$ko.sha256" "$info" \
+                 --title "Driver for $kernel (Unraid ${unraid})" --notes "$notes"; then
+              published+=("$ko")
+            else
+              echo "::error::could not publish $kernel"
+              failed=1
+            fi
+          done
+
+          if [ ${#published[@]} -gt 0 ]; then
+            python3 build/make-plg.py --add "${published[@]}"
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add drivers.sha256 CHANGES.md fusionio.plg
+            kernels="$(printf '%s\n' "${published[@]}" | sed 's#.*/iomemory-vsl-##; s#\.ko$##' | paste -sd ' ')"
+            git commit -q -m "Pin drivers: $kernels"
+            pushed=""
+            for try in 1 2 3 4 5; do
+              if git pull -q --rebase origin "${GITHUB_REF_NAME}" && git push -q origin "HEAD:${GITHUB_REF_NAME}"; then
+                pushed=1; break
+              fi
+              sleep 10
+            done
+            if [ -z "$pushed" ]; then
+              echo "::error::published but could not commit the checksums; the next run stops until this is fixed (see .github/scripts/plan.py)"
+              exit 1
+            fi
           fi
+          exit $failed

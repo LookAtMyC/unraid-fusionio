@@ -4,8 +4,14 @@ Reads Unraid's public release list, finds the kernel each release ships
 (from its update plugin), and prints a GitHub Actions matrix of kernels
 that have no release in this repository yet.
 
+A published driver is never rebuilt or replaced: the plugin pins its SHA-256
+(drivers.sha256), so its bytes must never change. Kernels that already have
+a release are skipped even when requested. A release whose kernel is missing
+from drivers.sha256 means an earlier run published it but could not pin it;
+that stops the plan until someone looks at it.
+
 Env:
-  REQUESTED   optional, space separated Unraid versions to build (forces them)
+  REQUESTED   optional, space separated Unraid versions to build
   MIN_VERSION oldest Unraid version to consider (default 6.12.0)
   EXISTING    newline separated release tags that already exist
 """
@@ -14,6 +20,9 @@ import os
 import re
 import sys
 import urllib.request
+from pathlib import Path
+
+DRIVERS = Path(__file__).resolve().parents[2] / "drivers.sha256"
 
 
 def get(url):
@@ -26,14 +35,24 @@ def vtuple(v):
     return tuple(int(x) for x in re.findall(r"\d+", v)[:3])
 
 
-releases = json.loads(get("https://releases.unraid.net/json"))
+VERSION_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+([-.][A-Za-z0-9.]+)?$")
+KERNEL_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+-Unraid$")
+PLUGIN_URL_RE = re.compile(r"^https://(releases|stable|next)\.(dl\.)?unraid\.net/")
+
 requested = os.environ.get("REQUESTED", "").split()
 min_version = vtuple(os.environ.get("MIN_VERSION", "6.12.0"))
 existing = set(os.environ.get("EXISTING", "").split())
 
-VERSION_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+([-.][A-Za-z0-9.]+)?$")
-KERNEL_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+-Unraid$")
-PLUGIN_URL_RE = re.compile(r"^https://(releases|stable|next)\.(dl\.)?unraid\.net/")
+pinned = set(re.findall(r"iomemory-vsl-(\S+-Unraid)\.ko", DRIVERS.read_text(encoding="utf-8")))
+unpinned = sorted(t for t in existing if KERNEL_RE.match(t) and t not in pinned)
+if unpinned:
+    print(f"::error::released but not pinned in drivers.sha256: {' '.join(unpinned)}. "
+          "An earlier run published these drivers but did not commit their checksums. "
+          "Delete those releases and their tags, then run the workflow again to rebuild them.",
+          file=sys.stderr)
+    sys.exit(1)
+
+releases = json.loads(get("https://releases.unraid.net/json"))
 
 builds = {}  # kernel -> unraid version (newest release using that kernel)
 for r in sorted(releases, key=lambda r: vtuple(str(r.get("version", ""))), reverse=True):
@@ -63,7 +82,9 @@ for r in sorted(releases, key=lambda r: vtuple(str(r.get("version", ""))), rever
         continue
     if kernel in builds:
         continue
-    if kernel in existing and not requested:
+    if kernel in existing:
+        if requested:
+            print(f"skip {v}: kernel {kernel} is already published and is never rebuilt", file=sys.stderr)
         continue
     builds[kernel] = v
 
