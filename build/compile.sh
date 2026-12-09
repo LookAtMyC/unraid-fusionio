@@ -61,6 +61,7 @@ git clone -q "$VSL_REPO" /build/iomemory-vsl
 cd /build/iomemory-vsl
 git checkout -q "$VSL_REF"
 VSL_COMMIT=$(git rev-parse --short HEAD)
+VSL_COMMIT_FULL=$(git rev-parse HEAD)
 make module KERNELVER="$KERNEL_RELEASE" FIOARCH=x86_64 MODULE_VERSION="$VSL_COMMIT" \
   >/work/driver-build.log 2>&1 || { tail -60 /work/driver-build.log; exit 1; }
 
@@ -76,7 +77,7 @@ unraid_version=$UNRAID_VERSION
 kernel_release=$KERNEL_RELEASE
 gcc_version=$GCC_VERSION
 vsl_repo=$VSL_REPO
-vsl_commit=$VSL_COMMIT
+vsl_commit=$VSL_COMMIT_FULL
 vermagic=$VERMAGIC
 built=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 EOF

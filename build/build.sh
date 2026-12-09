@@ -9,7 +9,7 @@
 # Optional environment:
 #   UNRAID_ZIP  path to an already downloaded unRAIDServer-<ver>-x86_64.zip
 #   VSL_REPO    driver source repo   (default: RemixVSL/iomemory-vsl)
-#   VSL_REF     driver branch/commit (default: main)
+#   VSL_REF     driver commit (default: the pinned commit below)
 #   WORK        working directory    (default: a new temp dir)
 set -euo pipefail
 
@@ -27,7 +27,9 @@ WORK="${WORK:-$(mktemp -d)}"
 mkdir -p "$WORK"
 WORK="$(absdir "$WORK")"
 export VSL_REPO="${VSL_REPO:-https://github.com/RemixVSL/iomemory-vsl.git}"
-export VSL_REF="${VSL_REF:-main}"
+# Driver source, pinned to one commit so every build can be traced to (and
+# rebuilt from) exactly that source. Change it deliberately, not by accident.
+export VSL_REF="${VSL_REF:-843024a41898f7315cb1dbef37250f5a09aef061}"
 
 # Git Bash on Windows rewrites /paths passed to docker; turn that off.
 export MSYS_NO_PATHCONV=1
